@@ -39,6 +39,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.repository == 'omacom/omarchy' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

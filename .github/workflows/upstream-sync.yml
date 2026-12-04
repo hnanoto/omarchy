@@ -1,0 +1,88 @@
+name: Sync with Upstream
+
+# Manually pulls new commits from omacom/omarchy (branch quattro) into this fork.
+# Run from Actions -> Sync with Upstream -> Run workflow.
+#
+# Modes:
+# - merge (default): merges upstream/quattro directly into quattro and pushes.
+#   If there are merge conflicts, fails cleanly without touching quattro.
+# - branch: creates/updates `sync/upstream-quattro` with the merged commits so
+#   you can review the diff or open a pull request inside the fork first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Sync mode (merge directly into quattro, or push to sync/upstream-quattro branch)'
+        required: false
+        default: 'merge'
+        type: choice
+        options:
+          - merge
+          - branch
+      upstream_branch:
+        description: 'Upstream branch to sync from'
+        required: false
+        default: 'quattro'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'omacom/omarchy'
+    name: Sync with omacom/omarchy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: quattro
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch and merge upstream
+        env:
+          MODE: ${{ inputs.mode }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git remote add upstream https://github.com/omacom/omarchy.git
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          behind=$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")
+          ahead=$(git rev-list --count "upstream/$UPSTREAM_BRANCH..HEAD")
+          echo "Fork status vs upstream/$UPSTREAM_BRANCH: ahead=$ahead, behind=$behind"
+
+          if (( behind == 0 )); then
+            echo "Already up to date with omacom/omarchy@$UPSTREAM_BRANCH." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          target_branch="quattro"
+          if [[ $MODE == "branch" ]]; then
+            target_branch="sync/upstream-${UPSTREAM_BRANCH}"
+            git checkout -B "$target_branch"
+          fi
+
+          if ! git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
+            echo "::error::Merge conflicts detected while syncing omacom/omarchy@$UPSTREAM_BRANCH. Resolve locally with 'git fetch upstream && git merge upstream/$UPSTREAM_BRANCH'."
+            git merge --abort || true
+            exit 1
+          fi
+
+          if [[ $MODE == "branch" ]]; then
+            git push --force-with-lease origin "$target_branch"
+            echo "Synced $behind commits into branch \`$target_branch\`." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            git push origin "$target_branch"
+            echo "Merged $behind commits from \`omacom/omarchy@$UPSTREAM_BRANCH\` into \`quattro\`." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

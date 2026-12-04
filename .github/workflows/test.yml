@@ -11,6 +11,7 @@ on:
   pull_request:
   push:
     branches: [quattro]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,7 +23,7 @@ concurrency:
 jobs:
   test:
     name: test (${{ matrix.shard }})
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'ubuntu-26.04' }}
+    runs-on: ${{ github.repository == 'omacom/omarchy' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'ubuntu-26.04' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false

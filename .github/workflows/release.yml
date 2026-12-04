@@ -1,0 +1,284 @@
+name: Build & Release
+
+# Builds real Arch Linux packages (`omarchy` + `omarchy-settings`) from this
+# repository using the official PKGBUILDs from omacom/omarchy-pkgs (with
+# OMARCHY_SRC pointed at this checkout), packages a clean source tarball and
+# SHA256SUMS, and publishes a GitHub Release.
+#
+# Trigger either by pushing a tag matching `v*` (e.g. `v4.6.0-hnanoto.1`) or
+# manually via Actions -> Build & Release -> Run workflow.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v4.6.0-hnanoto.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate scripts & catalogs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check bash syntax in bin/ and install/
+        run: |
+          set -euo pipefail
+          checked=0
+          for f in bin/*; do
+            [[ -f $f ]] || continue
+            if head -n 1 "$f" | grep -q '^#!/bin/bash'; then
+              bash -n "$f"
+              (( ++checked ))
+            fi
+          done
+          while IFS= read -r -d '' f; do
+            bash -n "$f"
+            (( ++checked ))
+          done < <(find install migrations -type f -name '*.sh' -print0)
+          echo "Validated bash syntax for $checked scripts."
+
+      - name: Check i18n catalog integrity
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/i18n-sync.py ]]; then
+            python3 scripts/i18n-sync.py pending >/dev/null
+            echo "i18n catalogs parsed cleanly."
+          fi
+
+  release:
+    name: Build packages & publish release
+    needs: validate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: src/omarchy
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: omacom/omarchy-pkgs
+          path: src/omarchy-pkgs
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT_NAME == "push" ]]; then
+            tag=$REF_NAME
+          else
+            tag=$INPUT_TAG
+          fi
+
+          if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.1"
+            exit 1
+          fi
+
+          version=${tag#v}
+          # Convert to pacman-compatible pkgver (no hyphens; attached rc/alpha/beta).
+          pkgver=$(printf '%s' "$version" \
+            | sed -E 's/-(rc|alpha|beta)([0-9]*)/\1\2/g; s/[-+]/./g')
+
+          commit=$(git -C src/omarchy rev-parse HEAD)
+
+          prerelease="false"
+          if [[ $INPUT_PRERELEASE == "true" ]] || [[ $tag =~ (rc|alpha|beta) ]]; then
+            prerelease="true"
+          fi
+
+          draft="false"
+          if [[ $INPUT_DRAFT == "true" ]]; then
+            draft="true"
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "pkgver=$pkgver"
+            echo "commit=$commit"
+            echo "prerelease=$prerelease"
+            echo "draft=$draft"
+          } >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Metadata"
+            echo "- **Tag**: \`$tag\`"
+            echo "- **Pacman \`pkgver\`**: \`$pkgver\`"
+            echo "- **Commit**: \`$commit\`"
+            echo "- **Pre-release**: \`$prerelease\`"
+            echo "- **Draft**: \`$draft\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare source tree and tarball
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist build-src
+          git -C src/omarchy archive --format=tar.gz --prefix="omarchy-${VERSION}/" HEAD \
+            > "dist/omarchy-${VERSION}.tar.gz"
+          tar -xzf "dist/omarchy-${VERSION}.tar.gz" --strip-components=1 -C build-src
+          printf '%s\n' "$VERSION" > build-src/version
+
+      - name: Build Arch packages (omarchy-settings & omarchy)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          PKGVER: ${{ steps.meta.outputs.pkgver }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/w" -w /w \
+            -e TAG="$TAG" \
+            -e PKGVER="$PKGVER" \
+            -e COMMIT="$COMMIT" \
+            -e REPO_URL="$REPO_URL" \
+            ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+              if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                chmod 0755 /usr/local/bin/pacman
+              fi
+
+              sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+              for attempt in 1 2 3; do
+                if pacman -Syu --noconfirm --needed base-devel git imagemagick >/dev/null; then
+                  break
+                elif (( attempt < 3 )); then
+                  echo "pacman failed (attempt $attempt/3), retrying in 15s..."
+                  sleep 15
+                else
+                  echo "::error::Could not install Arch build dependencies"
+                  exit 1
+                fi
+              done
+
+              useradd -m builder
+              mkdir -p /tmp/build
+              chown -R builder:builder /tmp/build
+
+              for pkg in omarchy-settings omarchy; do
+                cp -a "/w/src/omarchy-pkgs/pkgbuilds/$pkg" "/tmp/build/$pkg"
+                sed -i \
+                  -e "s|^_tag=.*|_tag='\''${TAG}'\''|" \
+                  -e "s|^_commit=.*|_commit='\''${COMMIT}'\''|" \
+                  -e "s|^pkgver=.*|pkgver=${PKGVER}|" \
+                  -e "s|^pkgrel=.*|pkgrel=1|" \
+                  -e "s|^url=.*|url='\''${REPO_URL}'\''|" \
+                  "/tmp/build/$pkg/PKGBUILD"
+                chown -R builder:builder "/tmp/build/$pkg"
+
+                echo "=== Building $pkg ($PKGVER-1) ==="
+                su - builder -c "cd /tmp/build/$pkg && OMARCHY_SRC=/w/build-src makepkg --nodeps --noconfirm --clean"
+
+                cp -v "/tmp/build/$pkg"/*.pkg.tar.zst /w/dist/
+              done
+
+              echo "=== Package metadata verification ==="
+              for pkgfile in /w/dist/*.pkg.tar.zst; do
+                echo "--- $(basename "$pkgfile") ---"
+                bsdtar -xOf "$pkgfile" .PKGINFO | grep -E "^(pkgname|pkgver|url|arch|depend = omarchy-settings)"
+              done
+            '
+
+      - name: Fix ownership and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" dist
+          (cd dist && sha256sum omarchy-*.tar.gz omarchy-*.pkg.tar.zst > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-${{ steps.meta.outputs.tag }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PKGVER: ${{ steps.meta.outputs.pkgver }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          IS_DRAFT: ${{ steps.meta.outputs.draft }}
+        run: |
+          set -euo pipefail
+
+          settings_pkg=$(basename dist/omarchy-settings-*.pkg.tar.zst)
+          omarchy_pkg=$(basename dist/omarchy-${PKGVER}-*.pkg.tar.zst)
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Install on Omarchy (Arch Linux x86_64)
+
+          Download both Arch packages from this release and install them together:
+
+          \`\`\`bash
+          gh release download ${TAG} -R ${GITHUB_REPOSITORY} -p '*.pkg.tar.zst' -p 'SHA256SUMS'
+          sha256sum --ignore-missing -c SHA256SUMS
+          sudo pacman -U ${settings_pkg} ${omarchy_pkg}
+          \`\`\`
+
+          ---
+          EOF
+
+          flags=(
+            -R "$GITHUB_REPOSITORY"
+            --target "$COMMIT"
+            --title "Omarchy ${TAG}"
+            --notes "$(cat /tmp/release-notes.md)"
+            --generate-notes
+          )
+          if [[ $IS_PRERELEASE == "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          if [[ $IS_DRAFT == "true" ]]; then
+            flags+=(--draft)
+          fi
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading updated assets..."
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi
