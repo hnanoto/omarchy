@@ -1,0 +1,374 @@
+name: Build Bootable ISO
+
+# Builds a real bootable x86_64 Omarchy ISO (for Rufus / balenaEtcher / Ventoy)
+# using omacom/omarchy-iso with --local-source pointed at this fork.
+#
+# Because Omarchy's full offline ISO is ~6.5 GB and GitHub Releases has a 2 GiB
+# per-file limit, this workflow splits the ISO into 1.9 GB parts and attaches
+# SHA-256 checksums plus 1-click reassembly scripts for Windows (Rufus) and
+# Linux/macOS to the GitHub Release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach the ISO to (e.g. v4.6.0-rc3-hnanoto.1)'
+        required: true
+        type: string
+      fast:
+        description: 'Use fast zstd compression (larger ISO, faster test build)'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as pre-release (only used if creating a new release)'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release (only used if creating a new release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-iso:
+    name: Build x86_64 ISO & upload to Release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          echo "=== Disk space before cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          docker system prune -af >/dev/null 2>&1 || true
+          echo "=== Disk space after cleanup ==="
+          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+          echo "Available disk space on /: ${avail_gb} GB" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: src/omarchy
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: omacom/omarchy-pkgs
+          path: src/omarchy-pkgs
+          persist-credentials: false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: omacom/omarchy-iso
+          path: src/omarchy-iso
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FAST: ${{ inputs.fast }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT_NAME == "push" ]]; then
+            tag=$REF_NAME
+          else
+            tag=$INPUT_TAG
+          fi
+
+          if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.1 or v4.6.0-rc3-hnanoto.1"
+            exit 1
+          fi
+
+          version=${tag#v}
+          pkgver=$(printf '%s' "$version" \
+            | sed -E 's/-(rc|alpha|beta)([0-9]*)/\1\2/g; s/[-+]/./g')
+          commit=$(git -C src/omarchy rev-parse HEAD)
+          iso_name="omarchy-${version}-x86_64.iso"
+
+          prerelease="false"
+          if [[ $INPUT_PRERELEASE == "true" ]] || [[ $tag =~ (rc|alpha|beta) ]]; then
+            prerelease="true"
+          fi
+
+          draft="false"
+          if [[ $INPUT_DRAFT == "true" ]]; then
+            draft="true"
+          fi
+
+          fast="false"
+          if [[ $INPUT_FAST == "true" ]]; then
+            fast="true"
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "pkgver=$pkgver"
+            echo "commit=$commit"
+            echo "iso_name=$iso_name"
+            echo "prerelease=$prerelease"
+            echo "draft=$draft"
+            echo "fast=$fast"
+          } >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### ISO Build Metadata"
+            echo "- **Tag**: \`$tag\`"
+            echo "- **ISO Name**: \`$iso_name\`"
+            echo "- **Pacman \`pkgver\`**: \`$pkgver\`"
+            echo "- **Fast compression**: \`$fast\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Patch fork version and PKGBUILDs for ISO build
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PKGVER: ${{ steps.meta.outputs.pkgver }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$VERSION" > src/omarchy/version
+
+          for pkg in omarchy-settings omarchy; do
+            sed -i \
+              -e "s|^_tag=.*|_tag='${TAG}'|" \
+              -e "s|^_commit=.*|_commit='${COMMIT}'|" \
+              -e "s|^pkgver=.*|pkgver=${PKGVER}|" \
+              -e "s|^pkgrel=.*|pkgrel=1|" \
+              -e "s|^url=.*|url='${REPO_URL}'|" \
+              "src/omarchy-pkgs/pkgbuilds/${pkg}/PKGBUILD"
+          done
+
+      - name: Build bootable x86_64 ISO
+        env:
+          FAST: ${{ steps.meta.outputs.fast }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+          OMARCHY_RUNTIME_PACKAGE: omarchy
+          OMARCHY_SETTINGS_PACKAGE: omarchy-settings
+          OMARCHY_LOCAL_PACKAGES: omarchy-settings omarchy
+        run: |
+          set -euo pipefail
+          args=(
+            --arch x86_64
+            --no-cache
+            --no-boot-offer
+            --local-source "$PWD/src/omarchy" "$PWD/src/omarchy-pkgs"
+          )
+          if [[ $FAST == "true" ]]; then
+            args+=(--fast)
+          fi
+
+          (cd src/omarchy-iso && ./bin/omarchy-iso-make "${args[@]}")
+
+          shopt -s nullglob
+          isos=(src/omarchy-iso/release/*.iso)
+          shopt -u nullglob
+          if (( ${#isos[@]} != 1 )); then
+            echo "::error::Expected 1 ISO in src/omarchy-iso/release/, found ${#isos[@]}"
+            ls -la src/omarchy-iso/release/
+            exit 1
+          fi
+
+          mkdir -p iso-dist
+          mv "${isos[0]}" "iso-dist/${ISO_NAME}"
+          ls -lh "iso-dist/${ISO_NAME}"
+
+      - name: Split ISO into <=1.9 GB parts and generate join scripts
+        env:
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+        run: |
+          set -euo pipefail
+          cd iso-dist
+
+          # Checksum of the full reassembled ISO.
+          sha256sum "$ISO_NAME" | tee "${ISO_NAME}.sha256"
+          iso_size_bytes=$(stat -c %s "$ISO_NAME")
+          iso_size_human=$(du -h "$ISO_NAME" | cut -f1)
+
+          # Split into 1900 MiB chunks (< 2 GiB GitHub Releases per-file limit).
+          split -b 1900M -d -a 2 "$ISO_NAME" "${ISO_NAME}.part."
+
+          # Remove full ISO now to keep disk usage low before upload.
+          rm -f "$ISO_NAME"
+
+          mapfile -t parts < <(printf '%s\n' "${ISO_NAME}.part."* | sort)
+          if (( ${#parts[@]} == 0 )); then
+            echo "::error::No ISO part files generated"
+            exit 1
+          fi
+
+          sha256sum "${parts[@]}" > "${ISO_NAME}.parts.sha256"
+
+          # Generate Linux / macOS join & verify script.
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'set -euo pipefail'
+            echo "ISO_NAME='${ISO_NAME}'"
+            echo 'PARTS=('
+            for p in "${parts[@]}"; do
+              echo "  '${p}'"
+            done
+            echo ')'
+            cat <<'SCRIPT'
+          for p in "${PARTS[@]}"; do
+            if [[ ! -f $p ]]; then
+              echo "Missing part file: $p" >&2
+              echo "Download all ${#PARTS[@]} parts into the same folder first." >&2
+              exit 1
+            fi
+          done
+
+          echo "Joining ${#PARTS[@]} parts into ${ISO_NAME}..."
+          cat "${PARTS[@]}" > "${ISO_NAME}"
+
+          if [[ -f "${ISO_NAME}.sha256" ]]; then
+            echo "Verifying SHA-256 checksum..."
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "${ISO_NAME}.sha256"
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 -c "${ISO_NAME}.sha256"
+            fi
+          fi
+          echo "Done! Flash ${ISO_NAME} to a USB stick using balenaEtcher, Rufus, Ventoy, or caligula."
+          SCRIPT
+          } > join-iso.sh
+          chmod +x join-iso.sh
+
+          # Generate Windows (Rufus) join script with explicit deterministic order and CRLF.
+          copy_expr=""
+          for p in "${parts[@]}"; do
+            if [[ -z $copy_expr ]]; then
+              copy_expr="\"${p}\""
+            else
+              copy_expr="${copy_expr} + \"${p}\""
+            fi
+          done
+
+          {
+            echo '@echo off'
+            echo 'setlocal'
+            echo "echo Joining ${#parts[@]} parts into ${ISO_NAME}..."
+            for p in "${parts[@]}"; do
+              echo "if not exist \"${p}\" ("
+              echo "  echo ERROR: Missing file ${p}. Download all ${#parts[@]} parts into the same folder."
+              echo '  pause'
+              echo '  exit /b 1'
+              echo ')'
+            done
+            echo "copy /b ${copy_expr} \"${ISO_NAME}\""
+            echo 'if errorlevel 1 ('
+            echo '  echo ERROR: Failed to join ISO parts.'
+            echo '  pause'
+            echo '  exit /b 1'
+            echo ')'
+            echo 'echo.'
+            echo 'echo Verifying SHA-256 checksum...'
+            echo "certutil -hashfile \"${ISO_NAME}\" SHA256"
+            echo "if exist \"${ISO_NAME}.sha256\" ("
+            echo '  echo Expected SHA-256:'
+            echo "  type \"${ISO_NAME}.sha256\""
+            echo ')'
+            echo 'echo.'
+            echo "echo Done! You can now write ${ISO_NAME} to a USB drive using Rufus or balenaEtcher."
+            echo 'pause'
+          } | sed 's/$/\r/' > join-iso-windows.bat
+
+          ls -lh
+          {
+            echo ""
+            echo "### Output"
+            echo "- **Full ISO size**: ${iso_size_human} (${iso_size_bytes} bytes)"
+            echo "- **Parts**: ${#parts[@]}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISO parts to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          IS_DRAFT: ${{ steps.meta.outputs.draft }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t part_names < <(cd iso-dist && printf '%s\n' "${ISO_NAME}.part."* | sort)
+          part_count=${#part_names[@]}
+
+          cat > /tmp/iso-section.md <<EOF
+
+          ## Bootable USB ISO (x86_64 — Rufus / balenaEtcher / Ventoy)
+
+          Because the full offline ISO is larger than GitHub's 2 GiB per-file limit, it is split into **${part_count} parts** (\`${ISO_NAME}.part.00\` .. \`${part_names[-1]}\`).
+
+          ### Windows (Rufus / balenaEtcher)
+          1. Download all **${part_count}** \`${ISO_NAME}.part.*\` files, \`${ISO_NAME}.sha256\`, and \`join-iso-windows.bat\` into the same folder.
+          2. Double-click \`join-iso-windows.bat\` to assemble \`${ISO_NAME}\` and verify its SHA-256 checksum.
+          3. Flash \`${ISO_NAME}\` to a USB drive with **Rufus** (DD Image mode recommended) or **balenaEtcher**.
+
+          ### Linux / macOS
+          \`\`\`bash
+          gh release download ${TAG} -R ${GITHUB_REPOSITORY} -p '${ISO_NAME}.*' -p 'join-iso.sh'
+          chmod +x join-iso.sh
+          ./join-iso.sh
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Uploading ISO assets to existing release $TAG..."
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" iso-dist/* --clobber
+
+            # Append ISO instructions once (avoid duplicating on re-runs).
+            current_body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body')
+            if [[ $current_body != *"## Bootable USB ISO"* ]]; then
+              printf '%s\n%s\n' "$current_body" "$(cat /tmp/iso-section.md)" > /tmp/updated-body.md
+              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/updated-body.md
+            fi
+          else
+            echo "Creating release $TAG with ISO assets..."
+            flags=(
+              -R "$GITHUB_REPOSITORY"
+              --target "$COMMIT"
+              --title "Omarchy ${TAG}"
+              --notes "$(cat /tmp/iso-section.md)"
+              --generate-notes
+            )
+            if [[ $IS_PRERELEASE == "true" ]]; then
+              flags+=(--prerelease)
+            fi
+            if [[ $IS_DRAFT == "true" ]]; then
+              flags+=(--draft)
+            fi
+            gh release create "$TAG" iso-dist/* "${flags[@]}"
+          fi
