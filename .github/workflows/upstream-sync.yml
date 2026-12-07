@@ -6,6 +6,8 @@ name: Sync with Upstream
 # Modes:
 # - merge (default): merges upstream/quattro directly into quattro and pushes.
 #   If there are merge conflicts, fails cleanly without touching quattro.
+#   When `auto_release` is true (default) and new commits were merged, also
+#   cuts the next `vX.Y.Z-hnanoto.N` release (packages + bootable ISO).
 # - branch: creates/updates `sync/upstream-quattro` with the merged commits so
 #   you can review the diff or open a pull request inside the fork first.
 
@@ -25,6 +27,11 @@ on:
         required: false
         default: 'quattro'
         type: string
+      auto_release:
+        description: 'Automatically cut a new fork release (packages + ISO) when new commits are merged'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -39,6 +46,10 @@ jobs:
     name: Sync with omacom/omarchy
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.sync.outputs.should_release }}
+      tag: ${{ steps.sync.outputs.tag }}
+      commit: ${{ steps.sync.outputs.commit }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -47,9 +58,12 @@ jobs:
           token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Fetch and merge upstream
+        id: sync
         env:
           MODE: ${{ inputs.mode }}
           UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          AUTO_RELEASE: ${{ inputs.auto_release }}
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
@@ -64,6 +78,7 @@ jobs:
 
           if (( behind == 0 )); then
             echo "Already up to date with omacom/omarchy@$UPSTREAM_BRANCH." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "should_release=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -82,7 +97,63 @@ jobs:
           if [[ $MODE == "branch" ]]; then
             git push --force-with-lease origin "$target_branch"
             echo "Synced $behind commits into branch \`$target_branch\`." | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            git push origin "$target_branch"
-            echo "Merged $behind commits from \`omacom/omarchy@$UPSTREAM_BRANCH\` into \`quattro\`." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "should_release=false" >>"$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          git push origin "$target_branch"
+          echo "Merged $behind commits from \`omacom/omarchy@$UPSTREAM_BRANCH\` into \`quattro\`." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # If SYNC_TOKEN is configured, pushing to quattro already triggers
+          # auto-release.yml via `on: push`; only chain inline when using github.token.
+          if [[ $AUTO_RELEASE != "true" || $HAS_SYNC_TOKEN == "true" ]]; then
+            echo "should_release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          commit=$(git rev-parse HEAD)
+          base_tag=$(git ls-remote --tags --refs https://github.com/omacom/omarchy.git 'v*' \
+            | awk -F'/' '{print $NF}' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1 || true)
+          if [[ -z $base_tag ]]; then
+            base_tag="v$(tr -d '[:space:]' < version | sed -E 's/^v//; s/[-+].*//')"
+          fi
+
+          max_n=0
+          while IFS= read -r existing_tag; do
+            [[ -n $existing_tag ]] || continue
+            n=${existing_tag#"${base_tag}-hnanoto."}
+            if [[ $n =~ ^[0-9]+$ ]] && (( n > max_n )); then
+              max_n=$n
+            fi
+          done < <(git tag -l "${base_tag}-hnanoto.*")
+
+          tag="${base_tag}-hnanoto.$((max_n + 1))"
+          git tag -a "$tag" -m "Omarchy ${tag}" "$commit"
+          git push origin "$tag"
+
+          {
+            echo "should_release=true"
+            echo "tag=$tag"
+            echo "commit=$commit"
+          } >>"$GITHUB_OUTPUT"
+
+          echo "Created release tag \`$tag\` at \`$commit\`." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      ref: ${{ needs.sync.outputs.commit }}
+
+  build-iso:
+    needs: [sync, release]
+    if: needs.sync.outputs.should_release == 'true'
+    uses: ./.github/workflows/build-iso.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      ref: ${{ needs.sync.outputs.commit }}

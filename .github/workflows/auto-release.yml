@@ -1,0 +1,163 @@
+name: Auto Release on Upstream Sync
+
+# Automatically cuts the next fork release (`vX.Y.Z-hnanoto.N`), builds the
+# Arch packages (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`, and
+# `omarchy-splashd` when required), builds the bootable x86_64 ISO, and
+# publishes everything to a GitHub Release whenever `quattro` receives an
+# upstream sync merge (e.g. GitHub's "Sync fork -> Update branch" button or
+# `git merge upstream/quattro`).
+#
+# Uses `workflow_call` so it works end-to-end with the default `GITHUB_TOKEN`
+# (no personal access token required) and avoids tag-push race conditions.
+
+on:
+  push:
+    branches:
+      - quattro
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag override (leave empty to auto-increment vX.Y.Z-hnanoto.N)'
+        required: false
+        default: ''
+        type: string
+      fast:
+        description: 'Use fast zstd compression for the ISO (larger ISO, faster build)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-quattro
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository != 'omacom/omarchy'
+    name: Detect upstream sync & cut next tag
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check trigger and create release tag
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          commit=$(git rev-parse HEAD)
+          subject=$(git log -1 --format=%s HEAD)
+          echo "HEAD: $commit ($subject)"
+
+          if [[ $EVENT_NAME == "push" ]]; then
+            # Only auto-release on upstream sync merges (GitHub "Sync fork -> Update branch"
+            # or `git merge upstream/quattro`), not on standalone workflow/fork edits.
+            if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              echo "Commit is not a merge commit; skipping automatic release." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "should_release=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ ! $subject =~ ^Merge[[:space:]].*(omacom|upstream) ]]; then
+              echo "Merge commit does not look like an upstream sync ('$subject'); skipping automatic release." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "should_release=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # Avoid duplicate releases if HEAD is already tagged with a fork release.
+          existing_on_head=$(git tag --points-at HEAD 'v*-hnanoto.*' | head -n 1 || true)
+          if [[ -n $existing_on_head && -z $INPUT_TAG ]]; then
+            echo "HEAD already has release tag '$existing_on_head'; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "should_release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n $INPUT_TAG ]]; then
+            tag=$INPUT_TAG
+          else
+            # Resolve latest stable upstream version tag (e.g. v4.6.0).
+            base_tag=$(git ls-remote --tags --refs https://github.com/omacom/omarchy.git 'v*' \
+              | awk -F'/' '{print $NF}' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1 || true)
+
+            if [[ -z $base_tag ]]; then
+              if [[ -f version ]]; then
+                base_tag="v$(tr -d '[:space:]' < version | sed -E 's/^v//; s/[-+].*//')"
+              else
+                echo "::error::Could not determine upstream base version tag."
+                exit 1
+              fi
+            fi
+
+            # Find highest existing `vX.Y.Z-hnanoto.N` tag on this fork and increment N.
+            max_n=0
+            while IFS= read -r existing_tag; do
+              [[ -n $existing_tag ]] || continue
+              n=${existing_tag#"${base_tag}-hnanoto."}
+              if [[ $n =~ ^[0-9]+$ ]] && (( n > max_n )); then
+                max_n=$n
+              fi
+            done < <(git tag -l "${base_tag}-hnanoto.*")
+
+            tag="${base_tag}-hnanoto.$((max_n + 1))"
+          fi
+
+          if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag'."
+            exit 1
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::Tag '${tag}' already exists."
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$tag" -m "Omarchy ${tag}" "$commit"
+          git push origin "$tag"
+
+          {
+            echo "should_release=true"
+            echo "tag=$tag"
+            echo "commit=$commit"
+          } >>"$GITHUB_OUTPUT"
+
+          {
+            echo "### Automatic Fork Release"
+            echo "- **Trigger**: \`$EVENT_NAME\`"
+            echo "- **Tag created**: \`$tag\`"
+            echo "- **Commit**: \`$commit\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.commit }}
+
+  build-iso:
+    needs: [prepare, release]
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/build-iso.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.commit }}
+      fast: ${{ github.event_name == 'workflow_dispatch' && inputs.fast || false }}

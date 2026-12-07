@@ -15,8 +15,34 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach the ISO to (e.g. v4.6.0-rc3-hnanoto.1)'
+        description: 'Release tag to attach the ISO to (e.g. v4.6.0-hnanoto.2)'
         required: true
+        type: string
+      fast:
+        description: 'Use fast zstd compression (larger ISO, faster test build)'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as pre-release (only used if creating a new release)'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release (only used if creating a new release)'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to attach the ISO to (e.g. v4.6.0-hnanoto.2)'
+        required: true
+        type: string
+      ref:
+        description: 'Git ref or commit SHA to build (defaults to calling ref)'
+        required: false
+        default: ''
         type: string
       fast:
         description: 'Use fast zstd compression (larger ISO, faster test build)'
@@ -38,7 +64,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-iso-${{ github.ref }}
+  group: build-iso-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -70,6 +96,7 @@ jobs:
 
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           path: src/omarchy
           fetch-depth: 0
           persist-credentials: false
@@ -98,14 +125,17 @@ jobs:
           INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if [[ $EVENT_NAME == "push" ]]; then
+          if [[ -n $INPUT_TAG ]]; then
+            tag=$INPUT_TAG
+          elif [[ $EVENT_NAME == "push" ]]; then
             tag=$REF_NAME
           else
-            tag=$INPUT_TAG
+            echo "::error::Missing release tag."
+            exit 1
           fi
 
           if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.1 or v4.6.0-rc3-hnanoto.1"
+            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.2 or v4.6.0-rc3-hnanoto.1"
             exit 1
           fi
 
@@ -130,6 +160,12 @@ jobs:
             fast="true"
           fi
 
+          # Pin SOURCE_DATE_EPOCH from mirror /lastsync for reproducible ISO builds.
+          source_date_epoch=$(curl -fsSL --retry 3 https://mirror.omarchy.org/lastsync 2>/dev/null | tr -d '[:space:]' || true)
+          if [[ ! $source_date_epoch =~ ^[1-9][0-9]*$ ]]; then
+            source_date_epoch=$(git -C src/omarchy log -1 --format=%ct)
+          fi
+
           {
             echo "tag=$tag"
             echo "version=$version"
@@ -139,6 +175,7 @@ jobs:
             echo "prerelease=$prerelease"
             echo "draft=$draft"
             echo "fast=$fast"
+            echo "source_date_epoch=$source_date_epoch"
           } >>"$GITHUB_OUTPUT"
 
           {
@@ -146,10 +183,12 @@ jobs:
             echo "- **Tag**: \`$tag\`"
             echo "- **ISO Name**: \`$iso_name\`"
             echo "- **Pacman \`pkgver\`**: \`$pkgver\`"
+            echo "- **SOURCE_DATE_EPOCH**: \`$source_date_epoch\`"
             echo "- **Fast compression**: \`$fast\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Patch fork version and PKGBUILDs for ISO build
+        id: patch
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
@@ -160,7 +199,12 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$VERSION" > src/omarchy/version
 
-          for pkg in omarchy-settings omarchy; do
+          local_pkgs=(omarchy-settings omarchy)
+          if [[ -d src/omarchy-pkgs/pkgbuilds/omarchy-boot-systemd ]]; then
+            local_pkgs+=(omarchy-boot-systemd)
+          fi
+
+          for pkg in "${local_pkgs[@]}"; do
             sed -i \
               -e "s|^_tag=.*|_tag='${TAG}'|" \
               -e "s|^_commit=.*|_commit='${COMMIT}'|" \
@@ -170,13 +214,18 @@ jobs:
               "src/omarchy-pkgs/pkgbuilds/${pkg}/PKGBUILD"
           done
 
+          echo "local_packages=${local_pkgs[*]}" >>"$GITHUB_OUTPUT"
+
       - name: Build bootable x86_64 ISO
         env:
           FAST: ${{ steps.meta.outputs.fast }}
           ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          TZ: UTC
+          LC_ALL: C.UTF-8
           OMARCHY_RUNTIME_PACKAGE: omarchy
           OMARCHY_SETTINGS_PACKAGE: omarchy-settings
-          OMARCHY_LOCAL_PACKAGES: omarchy-settings omarchy
+          OMARCHY_LOCAL_PACKAGES: ${{ steps.patch.outputs.local_packages }}
         run: |
           set -euo pipefail
           args=(

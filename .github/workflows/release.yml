@@ -1,12 +1,14 @@
 name: Build & Release
 
-# Builds real Arch Linux packages (`omarchy` + `omarchy-settings`) from this
+# Builds real Arch Linux packages (`omarchy`, `omarchy-settings`,
+# `omarchy-boot-systemd`, and `omarchy-splashd` when required) from this
 # repository using the official PKGBUILDs from omacom/omarchy-pkgs (with
 # OMARCHY_SRC pointed at this checkout), packages a clean source tarball and
 # SHA256SUMS, and publishes a GitHub Release.
 #
-# Trigger either by pushing a tag matching `v*` (e.g. `v4.6.0-hnanoto.1`) or
-# manually via Actions -> Build & Release -> Run workflow.
+# Trigger by pushing a tag matching `v*` (e.g. `v4.6.0-hnanoto.2`), via
+# `workflow_call` from auto-release/upstream-sync, or manually via
+# Actions -> Build & Release -> Run workflow.
 
 on:
   push:
@@ -15,8 +17,29 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v4.6.0-hnanoto.1)'
+        description: 'Release tag (e.g. v4.6.0-hnanoto.2)'
         required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v4.6.0-hnanoto.2)'
+        required: true
+        type: string
+      ref:
+        description: 'Git ref or commit SHA to build (defaults to calling ref)'
+        required: false
+        default: ''
         type: string
       prerelease:
         description: 'Mark as pre-release'
@@ -33,7 +56,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
       - name: Check bash syntax in bin/ and install/
@@ -81,6 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           path: src/omarchy
           fetch-depth: 0
           persist-credentials: false
@@ -101,14 +126,17 @@ jobs:
           INPUT_DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if [[ $EVENT_NAME == "push" ]]; then
+          if [[ -n $INPUT_TAG ]]; then
+            tag=$INPUT_TAG
+          elif [[ $EVENT_NAME == "push" ]]; then
             tag=$REF_NAME
           else
-            tag=$INPUT_TAG
+            echo "::error::Missing release tag."
+            exit 1
           fi
 
           if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.1 or v4.6.0-rc3-hnanoto.1"
+            echo "::error::Invalid release tag '$tag'. Expected format like v4.6.0-hnanoto.2 or v4.6.0-rc3-hnanoto.1"
             exit 1
           fi
 
@@ -158,7 +186,7 @@ jobs:
           tar -xzf "dist/omarchy-${VERSION}.tar.gz" --strip-components=1 -C build-src
           printf '%s\n' "$VERSION" > build-src/version
 
-      - name: Build Arch packages (omarchy-settings & omarchy)
+      - name: Build Arch packages (omarchy-settings, omarchy, omarchy-boot-systemd, omarchy-splashd)
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           PKGVER: ${{ steps.meta.outputs.pkgver }}
@@ -180,7 +208,7 @@ jobs:
 
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
-                if pacman -Syu --noconfirm --needed base-devel git imagemagick >/dev/null; then
+                if pacman -Syu --noconfirm --needed base-devel git imagemagick pkgconf libdrm freetype2 libinput libxkbcommon systemd-libs >/dev/null; then
                   break
                 elif (( attempt < 3 )); then
                   echo "pacman failed (attempt $attempt/3), retrying in 15s..."
@@ -195,7 +223,12 @@ jobs:
               mkdir -p /tmp/build
               chown -R builder:builder /tmp/build
 
-              for pkg in omarchy-settings omarchy; do
+              pkgs=(omarchy-settings omarchy)
+              if [[ -d /w/src/omarchy-pkgs/pkgbuilds/omarchy-boot-systemd ]]; then
+                pkgs+=(omarchy-boot-systemd)
+              fi
+
+              for pkg in "${pkgs[@]}"; do
                 cp -a "/w/src/omarchy-pkgs/pkgbuilds/$pkg" "/tmp/build/$pkg"
                 sed -i \
                   -e "s|^_tag=.*|_tag='\''${TAG}'\''|" \
@@ -212,10 +245,23 @@ jobs:
                 cp -v "/tmp/build/$pkg"/*.pkg.tar.zst /w/dist/
               done
 
+              # Bundle omarchy-splashd whenever the built omarchy package depends on it,
+              # so machines on the stable channel (where omarchy-splashd is not yet
+              # published) can install this release cleanly with pacman -U.
+              omarchy_pkg=$(ls /w/dist/omarchy-"${PKGVER}"-*.pkg.tar.zst | head -n 1)
+              if [[ -d /w/src/omarchy-pkgs/pkgbuilds/omarchy-splashd ]] \
+                && bsdtar -xOf "$omarchy_pkg" .PKGINFO | grep -q "^depend = omarchy-splashd"; then
+                cp -a /w/src/omarchy-pkgs/pkgbuilds/omarchy-splashd /tmp/build/omarchy-splashd
+                chown -R builder:builder /tmp/build/omarchy-splashd
+                echo "=== Building omarchy-splashd (required by omarchy) ==="
+                su - builder -c "cd /tmp/build/omarchy-splashd && makepkg --noconfirm --clean"
+                cp -v /tmp/build/omarchy-splashd/*.pkg.tar.zst /w/dist/
+              fi
+
               echo "=== Package metadata verification ==="
               for pkgfile in /w/dist/*.pkg.tar.zst; do
                 echo "--- $(basename "$pkgfile") ---"
-                bsdtar -xOf "$pkgfile" .PKGINFO | grep -E "^(pkgname|pkgver|url|arch|depend = omarchy-settings)"
+                bsdtar -xOf "$pkgfile" .PKGINFO | grep -E "^(pkgname|pkgver|url|arch|depend = omarchy-)" || true
               done
             '
 
@@ -223,7 +269,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" dist
-          (cd dist && sha256sum omarchy-*.tar.gz omarchy-*.pkg.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum omarchy-*.tar.gz *.pkg.tar.zst > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
@@ -245,22 +291,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          settings_pkg=$(basename dist/omarchy-settings-*.pkg.tar.zst)
-          omarchy_pkg=$(basename dist/omarchy-${PKGVER}-*.pkg.tar.zst)
+          shopt -s nullglob
+          settings_pkgs=(dist/omarchy-settings-*.pkg.tar.zst)
+          omarchy_pkgs=(dist/omarchy-"${PKGVER}"-*.pkg.tar.zst)
+          splashd_pkgs=(dist/omarchy-splashd-*.pkg.tar.zst)
+          boot_systemd_pkgs=(dist/omarchy-boot-systemd-*.pkg.tar.zst)
+          shopt -u nullglob
 
-          cat > /tmp/release-notes.md <<EOF
-          ## Install on Omarchy (Arch Linux x86_64)
+          settings_pkg=$(basename "${settings_pkgs[0]}")
+          omarchy_pkg=$(basename "${omarchy_pkgs[0]}")
 
-          Download both Arch packages from this release and install them together:
+          install_pkgs=()
+          if (( ${#splashd_pkgs[@]} > 0 )); then
+            install_pkgs+=("$(basename "${splashd_pkgs[0]}")")
+          fi
+          install_pkgs+=("$settings_pkg" "$omarchy_pkg")
 
-          \`\`\`bash
-          gh release download ${TAG} -R ${GITHUB_REPOSITORY} -p '*.pkg.tar.zst' -p 'SHA256SUMS'
-          sha256sum --ignore-missing -c SHA256SUMS
-          sudo pacman -U ${settings_pkg} ${omarchy_pkg}
-          \`\`\`
-
-          ---
-          EOF
+          {
+            echo "## Install on Omarchy (Arch Linux x86_64)"
+            echo ""
+            echo "Download the Arch packages from this release and install them together:"
+            echo ""
+            echo '```bash'
+            echo "gh release download ${TAG} -R ${GITHUB_REPOSITORY} -p '*.pkg.tar.zst' -p 'SHA256SUMS'"
+            echo "sha256sum --ignore-missing -c SHA256SUMS"
+            echo "sudo pacman -U ${install_pkgs[*]}"
+            echo '```'
+            if (( ${#boot_systemd_pkgs[@]} > 0 )); then
+              boot_systemd_pkg=$(basename "${boot_systemd_pkgs[0]}")
+              echo ""
+              echo "> **Using \`systemd-boot\` (\`omarchy-boot-systemd\`)?** Include \`${boot_systemd_pkg}\` in the same \`sudo pacman -U\` command. (Keep it out if you still boot with Limine.)"
+            fi
+            echo ""
+            echo "---"
+          } > /tmp/release-notes.md
 
           flags=(
             -R "$GITHUB_REPOSITORY"
@@ -279,6 +343,12 @@ jobs:
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists; uploading updated assets..."
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" dist/* --clobber
+
+            current_body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body')
+            if [[ $current_body != *"## Install on Omarchy"* ]]; then
+              printf '%s\n%s\n' "$(cat /tmp/release-notes.md)" "$current_body" > /tmp/updated-body.md
+              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/updated-body.md
+            fi
           else
             gh release create "$TAG" dist/* "${flags[@]}"
           fi
