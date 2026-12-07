@@ -28,10 +28,19 @@ on:
         default: 'quattro'
         type: string
       auto_release:
-        description: 'Automatically cut a new fork release (packages + ISO) when new commits are merged'
+        description: 'Automatically cut a new fork release when new commits are merged'
         required: false
         default: true
         type: boolean
+      build_iso:
+        description: 'Build bootable ISO (auto = only on new upstream versions *-hnanoto.1)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
 
 permissions:
   contents: write
@@ -48,6 +57,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       should_release: ${{ steps.sync.outputs.should_release }}
+      should_build_iso: ${{ steps.sync.outputs.should_build_iso }}
       tag: ${{ steps.sync.outputs.tag }}
       commit: ${{ steps.sync.outputs.commit }}
     steps:
@@ -63,6 +73,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
           AUTO_RELEASE: ${{ inputs.auto_release }}
+          INPUT_BUILD_ISO: ${{ inputs.build_iso }}
           HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
@@ -134,13 +145,23 @@ jobs:
           git tag -a "$tag" -m "Omarchy ${tag}" "$commit"
           git push origin "$tag"
 
+          should_build_iso="false"
+          if [[ $INPUT_BUILD_ISO == "true" ]]; then
+            should_build_iso="true"
+          elif [[ $INPUT_BUILD_ISO == "false" ]]; then
+            should_build_iso="false"
+          elif [[ $tag == *-hnanoto.1 ]]; then
+            should_build_iso="true"
+          fi
+
           {
             echo "should_release=true"
+            echo "should_build_iso=$should_build_iso"
             echo "tag=$tag"
             echo "commit=$commit"
           } >>"$GITHUB_OUTPUT"
 
-          echo "Created release tag \`$tag\` at \`$commit\`." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Created release tag \`$tag\` at \`$commit\` (build ISO: \`$should_build_iso\`)." | tee -a "$GITHUB_STEP_SUMMARY"
 
   release:
     needs: sync
@@ -152,7 +173,7 @@ jobs:
 
   build-iso:
     needs: [sync, release]
-    if: needs.sync.outputs.should_release == 'true'
+    if: needs.sync.outputs.should_release == 'true' && needs.sync.outputs.should_build_iso == 'true'
     uses: ./.github/workflows/build-iso.yml
     with:
       tag: ${{ needs.sync.outputs.tag }}

@@ -2,10 +2,15 @@ name: Auto Release on Upstream Sync
 
 # Automatically cuts the next fork release (`vX.Y.Z-hnanoto.N`), builds the
 # Arch packages (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`, and
-# `omarchy-splashd` when required), builds the bootable x86_64 ISO, and
-# publishes everything to a GitHub Release whenever `quattro` receives an
-# upstream sync merge (e.g. GitHub's "Sync fork -> Update branch" button or
-# `git merge upstream/quattro`).
+# `omarchy-splashd` when required), and publishes everything to a GitHub
+# Release whenever `quattro` receives an upstream sync merge (e.g. GitHub's
+# "Sync fork -> Update branch" button or `git merge upstream/quattro`).
+#
+# By default (`build_iso: auto`), the ~6.5 GB bootable x86_64 ISO is only
+# built automatically on the first release of a new upstream version
+# (`*-hnanoto.1`, e.g. `v4.6.1-hnanoto.1` or `v4.7.0-hnanoto.1`). For any
+# intermediate release you can still trigger `Build Bootable ISO` manually or
+# pass `build_iso: true` via `workflow_dispatch`.
 #
 # Uses `workflow_call` so it works end-to-end with the default `GITHUB_TOKEN`
 # (no personal access token required) and avoids tag-push race conditions.
@@ -21,6 +26,15 @@ on:
         required: false
         default: ''
         type: string
+      build_iso:
+        description: 'Build bootable ISO (auto = only on new upstream versions *-hnanoto.1)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
       fast:
         description: 'Use fast zstd compression for the ISO (larger ISO, faster build)'
         required: false
@@ -42,6 +56,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
+      should_build_iso: ${{ steps.check.outputs.should_build_iso }}
       tag: ${{ steps.check.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
     steps:
@@ -54,6 +69,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUILD_ISO: ${{ inputs.build_iso }}
         run: |
           set -euo pipefail
 
@@ -132,8 +148,18 @@ jobs:
           git tag -a "$tag" -m "Omarchy ${tag}" "$commit"
           git push origin "$tag"
 
+          should_build_iso="false"
+          if [[ $INPUT_BUILD_ISO == "true" ]]; then
+            should_build_iso="true"
+          elif [[ $INPUT_BUILD_ISO == "false" ]]; then
+            should_build_iso="false"
+          elif [[ $tag == *-hnanoto.1 ]]; then
+            should_build_iso="true"
+          fi
+
           {
             echo "should_release=true"
+            echo "should_build_iso=$should_build_iso"
             echo "tag=$tag"
             echo "commit=$commit"
           } >>"$GITHUB_OUTPUT"
@@ -143,6 +169,7 @@ jobs:
             echo "- **Trigger**: \`$EVENT_NAME\`"
             echo "- **Tag created**: \`$tag\`"
             echo "- **Commit**: \`$commit\`"
+            echo "- **Build bootable ISO**: \`$should_build_iso\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
   release:
@@ -155,7 +182,7 @@ jobs:
 
   build-iso:
     needs: [prepare, release]
-    if: needs.prepare.outputs.should_release == 'true'
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.should_build_iso == 'true'
     uses: ./.github/workflows/build-iso.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
